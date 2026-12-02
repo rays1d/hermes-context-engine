@@ -39,27 +39,67 @@ PROTECTION_FRACTION = 0.05
 PROTECTION_FLOOR_FRAC = 0.08
 PROTECTION_FLOOR_ABS = 16_000
 PROTECTION_CEILING = 64_000
+AUTO_QUEUE_MIN_TOKENS = 25_000    # 重建放行但队列为空时，自动入队的回收量门槛（env 可覆盖）
 MIN_RATIO = 0.05
 MAX_RATIO = 50.0
 _PLACEHOLDER_RE = re.compile(r"^\[dropped §(\d+)§\]$")
 
 
-def _env_bool(key: str, default: bool) -> bool:
+def _config_raw(key: str) -> Optional[str]:
+    """A config knob's value: process environment first, then the profile's secrets.
+
+    A multiplexing gateway keeps each profile's ``.env`` out of ``os.environ`` on
+    purpose — profile A's keys would leak into profile B's turns and subprocesses —
+    and serves them through a context-local secret scope instead. A plugin that only
+    looks at ``os.environ`` silently falls back to its defaults in that deployment;
+    the operator's configured value never arrives. The scope is fail-closed (a read
+    outside a routed turn raises), which here simply means "not configured".
+    """
     raw = os.environ.get(key)
-    if raw is None or not str(raw).strip():
+    if raw is not None and str(raw).strip():
+        return raw
+    try:
+        from agent.secret_scope import get_secret
+    except Exception:
+        return None
+    try:
+        value = get_secret(key)
+    except Exception:
+        return None
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _env_bool(key: str, default: bool) -> bool:
+    raw = _config_raw(key)
+    if raw is None:
         return default
     return str(raw).strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _env_float(key: str, default: float) -> float:
-    raw = os.environ.get(key)
-    if raw is None or not str(raw).strip():
+    raw = _config_raw(key)
+    if raw is None:
         return default
     try:
         return float(str(raw).strip())
     except ValueError:
         logger.warning("HCE config %s=%r is not a number; using default %s", key, raw, default)
         return default
+
+
+def _in_foreign_tool_scope() -> bool:
+    """True inside a host-imposed tool scope (background-review forks).
+
+    Those forks run on a snapshot of the parent conversation that already carries
+    this engine's frozen reminders, share the parent's session id, and have no drop
+    tool in their whitelist. Tagging or rebuilding there would act on a stale tail,
+    and the reminder they inherited would burn review iterations on a denied call.
+    """
+    try:
+        from hermes_cli.plugins import _thread_tool_whitelist
+    except Exception:
+        return False
+    return getattr(_thread_tool_whitelist, "allowed", None) is not None
 
 
 def _last_user_identity(scan: Any) -> Optional[str]:
@@ -231,6 +271,10 @@ class HermesContextEngine(ContextEngine):
         try:
             if not self._enabled:
                 return None
+            if _in_foreign_tool_scope():
+                # A review fork sees a frozen copy of the parent tail but has no drop
+                # tool. Leave its request exactly as inherited.
+                return None
             if not isinstance(request_messages, list) or not conversation_messages:
                 return None
             if not self._session_id:
@@ -255,10 +299,21 @@ class HermesContextEngine(ContextEngine):
                 reasons = self._rebuild_reasons(conn, queued_tokens, queued_count, changed)
                 landed = False
                 if reasons:
+                    if not pending:
+                        # 重建许可已经发出，但队列是空的：这一趟只会重写同样的字节，
+                        # 白白丢掉 provider 的前缀缓存。自己挑最老的一批入队。
+                        if self._auto_queue_oldest(
+                            conn, scan, unit_tag_numbers, tag_rows, protected, now
+                        ):
+                            pending = store.load_pending(conn, sid)
+                        elif not any(r.startswith("reconcile") for r in reasons):
+                            # 没有可回收的东西：重建零收益，这趟不重建。
+                            # reconcile 例外——标记已随宿主压缩消失，必须重写。
+                            reasons = []
                     landed = self._land_pending(
                         conn, conversation_messages, scan, unit_tag_numbers, tag_rows,
                         pending, protected, now,
-                    )
+                    ) if reasons else False
                 nudge_text = self._nudge_for_pass(
                     conn, conversation_messages, scan, unit_tag_numbers, tag_rows,
                     protected, landed,
@@ -382,6 +437,61 @@ class HermesContextEngine(ContextEngine):
                 continue  # already priced with the arc that takes it off the wire
             total += float(tokens) if form == "remove" else max(tokens - placeholder_cost, 0.0)
         return int(total), len(queued)
+
+    def _auto_queue_oldest(
+        self, conn: Any, scan: Any, unit_tag_numbers: dict[tuple, int],
+        tag_rows: dict[int, dict[str, Any]], protected: Optional[set[int]], now: float,
+    ) -> int:
+        """入库最老的一批可回收工具单元——仅当重建放行但队列为空。
+
+        这种重建只会重写同样的字节，白白摸掉 provider 的前缀缓存。提醒已经在报
+        这批可回收量，替模型做同一个决定：入队不销毁任何东西（落地时才发生，原
+        文进 source_contents），而且只从最老的开始。
+        """
+        store = self._store
+        sid = self._session_id or ""
+        if store is None or not sid or not unit_tag_numbers:
+            return 0
+        # 上一趟自动入了队，但压力没降：说明砍掉的不是重头，接着砍只会白白烧缓存。
+        usage_pct = self._usage_percent(conn)
+        try:
+            last_pct = store.get_meta_in_tx(conn, sid, "auto_queue_pct", None)
+        except Exception:
+            last_pct = None
+        if last_pct is not None and usage_pct >= float(last_pct):
+            return 0
+        floor = _env_float("HCE_AUTO_RECLAIM_TOKENS", float(AUTO_QUEUE_MIN_TOKENS))
+        if floor <= 0:
+            return 0                     # 显式关闭：自动入队只走模型盖章的队列
+        picked: list[int] = []
+        total = 0
+        for unit in scan.units:            # scan.units 按对话顺序，从老到新
+            if unit.kind != "tool":
+                continue
+            number = unit_tag_numbers.get(
+                (unit.kind, unit.carrier_id, unit.call_id, unit.part_index)
+            )
+            if number is None:
+                continue
+            if protected is not None and number in protected:
+                continue
+            row = tag_rows.get(number)
+            if row is None or row.get("status") != "active":
+                continue
+            picked.append(number)
+            total += self._tag_token(tag_rows, number)
+            if total >= floor:
+                break                      # 够一次重建就停手，不连带清空尾部
+        if not picked:
+            return 0
+        for number in picked:
+            store.queue_drop(conn, sid, number, "skeleton", now)
+        store.set_meta(conn, sid, "auto_queue_pct", round(usage_pct, 3))
+        logger.info(
+            "HCE auto-queued %d oldest outputs (%d tokens, floor=%d) (session=%s)",
+            len(picked), total, int(floor), sid,
+        )
+        return len(picked)
 
     def _rebuild_reasons(
         self, conn: Any, queued_tokens: int, queued_count: int, changed: bool,

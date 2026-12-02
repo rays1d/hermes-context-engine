@@ -182,7 +182,7 @@ def test_ac3_restart_reproduces_bytes(make_engine):
 
 def test_remove_form_for_large_args_arc(make_engine):
     """大参数弧 → 整体移除：结果消息消失、owner 的 tool_calls 摘除该调用。"""
-    engine = make_engine()
+    engine = make_engine(auto_reclaim=0)   # 本用例只验 form，不验自动入队
     counter = Counter()
     conversation: list[dict] = []
     for _ in range(2):
@@ -388,7 +388,7 @@ def test_newest_tool_arcs_always_visible(make_engine):
 
 def test_remove_downgrades_when_owner_would_empty(make_engine):
     """大参数弧本该整体移除；但若 owner 没了调用就只剩空壳，降级为骨架。"""
-    engine = make_engine(context_length=200_000)
+    engine = make_engine(context_length=200_000, auto_reclaim=0)   # 本用例只验降级
     counter = Counter()
     conversation: list[dict] = []
     for _ in range(2):

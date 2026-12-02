@@ -46,10 +46,13 @@ def make_engine(tmp_path, monkeypatch):
         context_length: int = 200_000,
         threshold: float | None = None,
         enabled: bool = True,
+        auto_reclaim: float | None = None,
     ):
         monkeypatch.setenv("HCE_ENABLED", "1" if enabled else "0")
         if threshold is not None:
             monkeypatch.setenv("HCE_EXECUTE_THRESHOLD", str(threshold))
+        if auto_reclaim is not None:
+            monkeypatch.setenv("HCE_AUTO_RECLAIM_TOKENS", str(auto_reclaim))
         from hce_plugin.engine import HermesContextEngine
 
         engine = HermesContextEngine()

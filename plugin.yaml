@@ -1,7 +1,7 @@
 name: context-engine
 label: Context Engine (cache-stable)
 kind: standalone
-version: 0.1.1
+version: 0.1.2
 description: >
   Cache-stable context engine for Hermes Agent (magic-context lineage, memory-less).
   Tags recyclable units (tool results, file parts) with durable §N§ markers, lets the
@@ -25,4 +25,8 @@ optional_env:
   - name: HCE_ESTIMATE_RATIO
     description: "Static provider-tokens-per-estimated-unit ratio, frozen once per session (default 1.0). Raise it when a model's tokenizer systematically counts more than this heuristic estimator, so the protected tail is larger in real tokens; never learned at runtime."
     prompt: "Estimate ratio (default 1.0)"
+    password: false
+  - name: HCE_AUTO_RECLAIM_TOKENS
+    description: "Reclaim floor for queueing the oldest tool outputs ourselves when a permitted rebuild finds an empty queue (default 25000). 0 disables auto-queueing."
+    prompt: "Auto-reclaim floor in tokens (default 25000, 0 disables)"
     password: false
