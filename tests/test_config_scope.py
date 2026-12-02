@@ -192,3 +192,28 @@ def test_no_rebuild_when_nothing_to_reclaim(make_engine):
             (engine._session_id,),
         ).fetchone()
     assert row is None, "a rebuild with nothing to land must not be counted"
+
+
+def test_session_start_refreshes_config_from_scope(tmp_path, monkeypatch):
+    """模板实例可能在 profile 的 secret scope 装好之前构造：会话开始必须重读一次。
+
+    gateway 会懒加载插件并缓存模板，再 clone 给每个 agent。构造时若还没有 scope，
+    `_threshold_pct` 会停在默认 65；只靠构造期读取，运维配的 20 永远到不了。
+    """
+    import hce_plugin.engine as engine_module
+    import agent.secret_scope as scope
+
+    monkeypatch.delenv("HCE_EXECUTE_THRESHOLD", raising=False)
+    monkeypatch.setattr(scope, "get_secret", lambda name, default=None: default)
+    engine = engine_module.HermesContextEngine()
+    assert engine._threshold_pct == 65.0
+
+    monkeypatch.setattr(
+        scope, "get_secret",
+        lambda name, default=None: "20" if name == "HCE_EXECUTE_THRESHOLD" else default,
+    )
+    engine.update_model("test-model", 200_000)
+    engine.bind_session_state(session_id="s-refresh")
+    engine.on_session_start("s-refresh", hermes_home=str(tmp_path), model="test-model")
+    assert engine._threshold_pct == 20.0
+    assert engine.threshold_tokens == 40_000

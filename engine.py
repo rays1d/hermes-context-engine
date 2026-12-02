@@ -120,14 +120,29 @@ class HermesContextEngine(ContextEngine):
     _ENGINE_NAME = "context-engine"
 
     def __init__(self) -> None:
-        self._enabled = _env_bool("HCE_ENABLED", True)
-        self._threshold_pct = _env_float("HCE_EXECUTE_THRESHOLD", 65.0)
-        self.threshold_percent = self._threshold_pct / 100.0
         self._store: Optional[Store] = None
         self._store_failed = False
         self._session_id: Optional[str] = None
         self._hermes_home: Optional[str] = None
         self._warned = False
+        self.last_prompt_tokens = 0
+        self.last_completion_tokens = 0
+        self.last_total_tokens = 0
+        self.context_length = 0
+        self.threshold_tokens = 0
+        self._load_config()
+
+    def _load_config(self) -> None:
+        """（重）读可调参数。
+
+        插件实例可能在 profile 的 secret scope 装上之前就被构造（模板实例），那时
+        ``_config_raw`` 什么都拿不到。所以每个会话开始时再读一次：那时候一定在
+        路由到该 profile 的 turn 里，配置才是运维真正配的值。
+        """
+        self._enabled = _env_bool("HCE_ENABLED", True)
+        self._threshold_pct = _env_float("HCE_EXECUTE_THRESHOLD", 65.0)
+        self.threshold_percent = self._threshold_pct / 100.0
+        self.threshold_tokens = int(self.context_length * self.threshold_percent)
 
     # ------------------------------------------------------------------
     # identity
@@ -149,6 +164,8 @@ class HermesContextEngine(ContextEngine):
 
     def on_session_start(self, session_id: str, **kwargs: Any) -> None:
         try:
+            # 会话开始一定在路由到本 profile 的 turn 里：此时重读可调参数。
+            self._load_config()
             self._session_id = str(session_id or "") or None
             home = kwargs.get("hermes_home")
             if home:
@@ -1347,8 +1364,7 @@ class HermesContextEngine(ContextEngine):
         config + token counters (共享持久后端，仅拷贝可变预算状态)."""
         clone = HermesContextEngine()
         clone._hermes_home = self._hermes_home
-        clone.threshold_percent = self.threshold_percent
-        clone._threshold_pct = self._threshold_pct
         clone.context_length = self.context_length
-        clone.threshold_tokens = self.threshold_tokens
+        # 用当前上下文重读配置（构造时可能还没有 profile 的 secret scope）。
+        clone._load_config()
         return clone
